@@ -1,0 +1,66 @@
+mod export glib;
+
+// camera.sr -- Camera: view rect plus follow target.
+//
+// Pure data plus math, no OS calls. Geometry is plain ints; negative
+// widths/heights are clamped to zero so every instance stays drawable.
+// follow() stores the target and raises the hasTarget flag; passing null
+// clears both, so follow() is null-safe. The game loop reads the target
+// position through x()/y() when hasTarget() holds. This file declares NO
+// free functions, so the flat-dispatch rule needs no audit here. No #on
+// regions, no vk* grants, no sibling imports: the glib.qs bundle merges
+// every src/*.sr flat.
+
+class Camera {
+    private int cx;
+    private int cy;
+    private int cw;
+    private int ch;
+    private GameObject camTarget;
+    private bool hasTargetFlag;
+
+    construct(int x, int y, int width, int height) {
+        if (width < 0) { width = 0; }
+        if (height < 0) { height = 0; }
+        this.cx = x;
+        this.cy = y;
+        this.cw = width;
+        this.ch = height;
+        this.camTarget = null;
+        this.hasTargetFlag = false;
+    }
+
+    public int x() { return this.cx; }
+
+    public int y() { return this.cy; }
+
+    public int width() { return this.cw; }
+
+    public int height() { return this.ch; }
+
+    public void setPosition(int x, int y) {
+        this.cx = x;
+        this.cy = y;
+    }
+
+    public void setSize(int width, int height) {
+        if (width < 0) { width = 0; }
+        if (height < 0) { height = 0; }
+        this.cw = width;
+        this.ch = height;
+    }
+
+    public void follow(GameObject target) {
+        if (target == null) {
+            this.camTarget = null;
+            this.hasTargetFlag = false;
+            return;
+        }
+        this.camTarget = target;
+        this.hasTargetFlag = true;
+    }
+
+    public bool hasTarget() { return this.hasTargetFlag; }
+
+    public GameObject target() { return this.camTarget; }
+}

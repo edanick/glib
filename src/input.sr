@@ -1,0 +1,80 @@
+mod export glib;
+
+// input.sr -- default key map (SPEC S7 table), data only.
+//
+// Read-only int/string globals: constness by construction. Gameplay code
+// reads the MOVE_* names (whole-string == checks); the KEY_* codes stay
+// in this one file, never scattered at call sites. InputState holds the
+// testable held-key set the movement math reads; it carries minimal
+// set/clear logic only, NO free functions, and NO #on regions.
+
+int KEY_W = 87;
+int KEY_A = 65;
+int KEY_S = 83;
+int KEY_D = 68;
+int KEY_SHIFT = 16;
+int KEY_F12 = 123;
+
+string MOVE_UP = "w";
+string MOVE_DOWN = "s";
+string MOVE_LEFT = "a";
+string MOVE_RIGHT = "d";
+string MOVE_SPRINT = "shift";
+string MOVE_DEBUG = "f12";
+
+// InputState -- testable held-key set, no OS hooks. The real event pump
+// lives in consumers later; the library owns this state plus the movement
+// math that reads it. Keys are whole-string MOVE_* names, lowercase only
+// ("w"/"a"/"s"/"d"/"shift"); unknown or null keys are ignored. Checks are
+// whole-string ==, never per-char.
+class InputState {
+    private bool heldW;
+    private bool heldA;
+    private bool heldS;
+    private bool heldD;
+    private bool heldShift;
+
+    construct() {
+        this.heldW = false;
+        this.heldA = false;
+        this.heldS = false;
+        this.heldD = false;
+        this.heldShift = false;
+    }
+
+    public void setKeyDown(string key) {
+        if (key == null) { return; }
+        if (key == MOVE_UP) { this.heldW = true; }
+        if (key == MOVE_DOWN) { this.heldS = true; }
+        if (key == MOVE_LEFT) { this.heldA = true; }
+        if (key == MOVE_RIGHT) { this.heldD = true; }
+        if (key == MOVE_SPRINT) { this.heldShift = true; }
+    }
+
+    public void setKeyUp(string key) {
+        if (key == null) { return; }
+        if (key == MOVE_UP) { this.heldW = false; }
+        if (key == MOVE_DOWN) { this.heldS = false; }
+        if (key == MOVE_LEFT) { this.heldA = false; }
+        if (key == MOVE_RIGHT) { this.heldD = false; }
+        if (key == MOVE_SPRINT) { this.heldShift = false; }
+    }
+
+    public bool isDown(string key) {
+        if (key == null) { return false; }
+        if (key == MOVE_UP) { return this.heldW; }
+        if (key == MOVE_DOWN) { return this.heldS; }
+        if (key == MOVE_LEFT) { return this.heldA; }
+        if (key == MOVE_RIGHT) { return this.heldD; }
+        if (key == MOVE_SPRINT) { return this.heldShift; }
+        return false;
+    }
+
+    public void clear() {
+        this.heldW = false;
+        this.heldA = false;
+        this.heldS = false;
+        this.heldD = false;
+        this.heldShift = false;
+    }
+}

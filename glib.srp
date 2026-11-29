@@ -1,0 +1,32 @@
+{
+    name: "glib",
+    version: "0.1.0",
+    description: "Silver game library: assets, audio, camera, and gameplay classes over vulkan.qs",
+    author: "Silver",
+    copyright: "Copyright 2026 Silver",
+    type: "quicksilver",
+    entry: "src/glib.sr",
+    sources: [
+        "src/glib.sr",
+        "src/object.sr",
+        "src/camera.sr",
+        "src/input.sr",
+        "src/movement.sr",
+        "src/asset.sr",
+        "src/audio.sr",
+        "src/player.sr",
+        "src/projectile.sr",
+        "src/game.sr",
+        "src/sprite.sr",
+        "src/collide.sr",
+        "src/xinput.sr",
+        "src/directinput.sr"
+    ],
+    output: "build/glib.qs",
+    imports: ["../vulkan-silver/build/vulkan.qs", "../png-codec/build/png.qs", "../opus-codec/build/opus.qs"],
+    nativeModules: [
+        { module: "vulkan1", windows: "vulkan-1.dll", linux: "libvulkan.so.1" },
+        { module: "xinput", windows: "XInput1_4.dll", linux: "libX11.so.6" },
+        { module: "winmm", windows: "winmm.dll", linux: "libX11.so.6" }
+    ]
+}

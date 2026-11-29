@@ -1,0 +1,132 @@
+mod export glib;
+
+// asset.sr -- Asset (PNG load handle, REAL decode via png.qs).
+//
+// Decode happens once at load time through pngDecode (png-codec/build/png.qs,
+// pure Silver, no grants); per-frame work uses the uploaded texture handle
+// only. A missing/corrupt/unsupported path yields an invalid Asset
+// (valid() == false, dims 0, pixels 0, error != 0), never a crash.
+// Empty path short-circuits without calling pngDecode (error 10, same code
+// pngDecode uses for unreadable files). pngDecode itself never throws
+// (missing file = code 10, fs.read throw caught inside), so this file needs
+// no try/catch: library code just calls pngDecode and maps the result.
+// Under silveri fs.read throws (caught inside pngDecode -> invalid image);
+// in compiled Windows exes fs.read works, so demos stay compiled-exe proof.
+// This file declares NO free functions, so the flat-dispatch rule needs no
+// audit here. No #on regions, no vk* grants, no sibling imports: the glib.qs
+// bundle merges every src/*.sr flat and png symbols resolve via the manifest
+// imports entry (flat-bundle rule, same as vulkan.qs reuse).
+//
+// Memory safety: destroy() is one unconditional teardown block (drops the
+// path, clears both flags, zeroes dims, resets error to 10, drops the cached
+// image) so it is null-safe and idempotent across partial setup and repeat
+// calls. All pixel reads are range-checked (invalid handle or null cache or
+// past-ends -> 0); PngImage.redAt and friends already range-check, the Asset
+// guard doubles it so the 0-past-ends contract holds even if cached dims
+// ever drift. imageWidth()/imageHeight() return 0 when invalid. error() is a
+// straight passthrough of the pngDecode error code (0 ok, 1 bad signature,
+// 2 truncated, 3 bad IHDR, 4 unsupported, 5 bad CRC, 6 zlib failure, 7 bad
+// filter, 8 missing IDAT, 9 palette/tRNS misuse, 10 file unreadable).
+
+class Asset {
+    private string apath;
+    private bool validFlag;
+    private int iw;
+    private int ih;
+    private bool decodedFlag;
+    private int ecode;
+    private PngImage cached;
+
+    construct(string assetPath) {
+        if (assetPath == "") {
+            this.apath = "";
+            this.validFlag = false;
+            this.decodedFlag = false;
+            this.iw = 0;
+            this.ih = 0;
+            this.ecode = 10;
+            this.cached = null;
+            return;
+        }
+        this.apath = assetPath;
+        PngImage decoded = pngDecode(assetPath);
+        if (decoded == null) {
+            this.validFlag = false;
+            this.decodedFlag = false;
+            this.iw = 0;
+            this.ih = 0;
+            this.ecode = 10;
+            this.cached = null;
+            return;
+        }
+        this.cached = decoded;
+        this.ecode = decoded.error();
+        if (decoded.valid()) {
+            this.iw = decoded.width();
+            this.ih = decoded.height();
+            this.decodedFlag = true;
+            this.validFlag = true;
+        } else {
+            this.iw = 0;
+            this.ih = 0;
+            this.decodedFlag = false;
+            this.validFlag = false;
+        }
+    }
+
+    public bool valid() { return this.validFlag; }
+
+    public string assetPath() { return this.apath; }
+
+    public int imageWidth() {
+        if (this.validFlag == false) { return 0; }
+        return this.iw;
+    }
+
+    public int imageHeight() {
+        if (this.validFlag == false) { return 0; }
+        return this.ih;
+    }
+
+    public bool decoded() { return this.decodedFlag; }
+
+    public int error() { return this.ecode; }
+
+    public int redAt(int x, int y) {
+        if (this.validFlag == false) { return 0; }
+        if (this.cached == null) { return 0; }
+        if (x < 0 || y < 0 || x >= this.iw || y >= this.ih) { return 0; }
+        return this.cached.redAt(x, y);
+    }
+
+    public int greenAt(int x, int y) {
+        if (this.validFlag == false) { return 0; }
+        if (this.cached == null) { return 0; }
+        if (x < 0 || y < 0 || x >= this.iw || y >= this.ih) { return 0; }
+        return this.cached.greenAt(x, y);
+    }
+
+    public int blueAt(int x, int y) {
+        if (this.validFlag == false) { return 0; }
+        if (this.cached == null) { return 0; }
+        if (x < 0 || y < 0 || x >= this.iw || y >= this.ih) { return 0; }
+        return this.cached.blueAt(x, y);
+    }
+
+    public int alphaAt(int x, int y) {
+        if (this.validFlag == false) { return 0; }
+        if (this.cached == null) { return 0; }
+        if (x < 0 || y < 0 || x >= this.iw || y >= this.ih) { return 0; }
+        return this.cached.alphaAt(x, y);
+    }
+
+    public void destroy() {
+        this.apath = "";
+        this.validFlag = false;
+        this.decodedFlag = false;
+        this.iw = 0;
+        this.ih = 0;
+        this.ecode = 10;
+        this.cached = null;
+    }
+}

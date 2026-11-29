@@ -1,0 +1,284 @@
+mod export glib;
+
+import { XInputGetState, XInputSetState } from xinput;
+
+// xinput.sr -- XInput gamepad binding (Win8+ XInput1_4.dll) behind the
+// friendly XInputPad wrapper. Poll-first design: construct + poll, then
+// read buttons/triggers/sticks; packet() changes when input changes, so
+// consumers can skip work when it is steady. Disconnected pads (headless
+// CI, unplugged pad, or silveri where natives resolve null) read all-false
+// / all-zero and setRumble is a silent no-op -- never a crash.
+//
+// Sources (numbers verified, not trusted from memory):
+//   [1] llvm-mingw xinput.h on this box
+//       (.../llvm-mingw-20260519-msvcrt-x86_64/include/xinput.h):
+//       DPAD_UP 0x0001, DPAD_DOWN 0x0002, DPAD_LEFT 0x0004,
+//       DPAD_RIGHT 0x0008, START 0x0010, BACK 0x0020, LEFT_THUMB 0x0040,
+//       RIGHT_THUMB 0x0080, LEFT_SHOULDER 0x0100, RIGHT_SHOULDER 0x0200,
+//       A 0x1000, B 0x2000, X 0x4000, Y 0x8000,
+//       LEFT_THUMB_DEADZONE 7849, RIGHT_THUMB_DEADZONE 8689,
+//       TRIGGER_THRESHOLD 30, XUSER_MAX_COUNT 4,
+//       XINPUT_GAMEPAD { WORD buttons; BYTE trigL; BYTE trigR;
+//                        SHORT lx; SHORT ly; SHORT rx; SHORT ry; },
+//       XINPUT_STATE { DWORD packet; XINPUT_GAMEPAD pad; },
+//       XINPUT_VIBRATION { WORD left; WORD right; },
+//       DWORD XInputGetState(DWORD index, XINPUT_STATE *state),
+//       DWORD XInputSetState(DWORD index, XINPUT_VIBRATION *vib).
+//   [2] Microsoft Learn: XInputGetState reference
+//       (learn.microsoft.com/en-us/windows/win32/api/xinput/
+//       nf-xinput-xinputgetstate): dwUserIndex 0..3, ERROR_SUCCESS (0) on
+//       success, ERROR_DEVICE_NOT_CONNECTED (1167) when unplugged.
+//   [3] Microsoft Learn: Getting Started With XInput
+//       (learn.microsoft.com/en-us/windows/win32/xinput/
+//       getting-started-with-xinput): deadzones 7849 / 8689 / 30.
+//   [4] Microsoft Learn / sdk-api XINPUT_GAMEPAD reference
+//       (ns-xinput-xinput_gamepad): button bitmask table 0x0001..0x8000,
+//       triggers 0..255, sticks s16 -32768..32767, TRIGGER_THRESHOLD as
+//       the greater-than bar for trigger presses.
+//
+// DLL note: implements XInput1_4.dll (Win8+ inbox, verified present in
+// C:\Windows\System32 alongside xinput1_3.dll and XInput9_1_0.dll).
+// Fallbacks (xinput1_3.dll for Win7, XInput9_1_0.dll legacy) are
+// documented only -- one stanza, one DLL, lazy linking keeps binaries
+// without XInput calls clean. Linux maps to libX11.so.6 as a
+// compile-only placeholder (basic_demo precedent): the game is
+// Windows-only and XInput calls never execute on Linux.
+//
+// FFI layout (vulkan.sr qword-slot rules): Silver int[] slots are 8-byte
+// qwords, little-endian, zeroed fresh. XINPUT_STATE is 16 bytes = int[2]
+// (packet u32 @ byte 0, buttons u16 @ 4, trigL @ 6, trigR @ 7, lx @ 8,
+// ly @ 10, rx @ 12, ry @ 14); reads use an oversized int[4] buffer
+// (MEMORY_SAFETY: oversize over exact, never undersize) and byte-offset
+// shifts masked after shifting, so arithmetic vs logical >> cannot leak
+// sign bits into a field. u16 stick halves sign-extend via >= 32768
+// minus 65536 (pure int math; no division on negatives).
+// XINPUT_VIBRATION packs into int[1] as left | (right << 16).
+//
+// Bundle rules: NO #on/#off regions anywhere in this file (bundles lex
+// raw -- one marker breaks every consumer); NO sibling imports and NO
+// vk*/other grants (the xinput single-export grants above are the only
+// native bridge here, per DOCS/254). silveri resolves natives to null:
+// GetState returns null rc, null != 0 reads true, so poll() takes the
+// disconnected path and every query stays at its zero value -- the
+// compiled --os windows exe is the proof path (same precedent as
+// vulkan.qs natives under silveri).
+// Flat-bundle audit (grep over the repo, Oct 2026): XInputPad,
+// xinputPadCount, xinputAnyConnected, and every XINPUT_GAMEPAD_* global
+// below appear nowhere else. Method names are receiver-dispatched and
+// exempt. Deadzone/button facts live in these read-only globals only
+// (S10.2 constness by construction: never reassigned, no setters).
+
+int XINPUT_GAMEPAD_DPAD_UP = 1;
+int XINPUT_GAMEPAD_DPAD_DOWN = 2;
+int XINPUT_GAMEPAD_DPAD_LEFT = 4;
+int XINPUT_GAMEPAD_DPAD_RIGHT = 8;
+int XINPUT_GAMEPAD_START = 16;
+int XINPUT_GAMEPAD_BACK = 32;
+int XINPUT_GAMEPAD_LEFT_THUMB = 64;
+int XINPUT_GAMEPAD_RIGHT_THUMB = 128;
+int XINPUT_GAMEPAD_LEFT_SHOULDER = 256;
+int XINPUT_GAMEPAD_RIGHT_SHOULDER = 512;
+int XINPUT_GAMEPAD_A = 4096;
+int XINPUT_GAMEPAD_B = 8192;
+int XINPUT_GAMEPAD_X = 16384;
+int XINPUT_GAMEPAD_Y = 32768;
+int XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE = 7849;
+int XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE = 8689;
+int XINPUT_GAMEPAD_TRIGGER_THRESHOLD = 30;
+
+// XInputPad -- one gamepad slot (0..3). Construct clamps the slot; poll
+// refreshes connected/packet/state and returns connected. All queries
+// read the last poll; before the first poll (or while disconnected)
+// they read false/0.
+class XInputPad {
+    private int pidx;
+    private bool connFlag;
+    private int pkt;
+    private int btns;
+    private int trigL;
+    private int trigR;
+    private int stLX;
+    private int stLY;
+    private int stRX;
+    private int stRY;
+    private int[] stateBuf;
+
+    construct(int playerIndex) {
+        if (playerIndex < 0) { playerIndex = 0; }
+        if (playerIndex > 3) { playerIndex = 3; }
+        this.pidx = playerIndex;
+        this.connFlag = false;
+        this.pkt = 0;
+        this.btns = 0;
+        this.trigL = 0;
+        this.trigR = 0;
+        this.stLX = 0;
+        this.stLY = 0;
+        this.stRX = 0;
+        this.stRY = 0;
+        this.stateBuf = new int[4];
+    }
+
+    // Polled every frame: reuse one XINPUT_STATE buffer (compiled Silver
+    // never frees, so a fresh array per poll would leak).
+    public bool poll() {
+        int[] state = this.stateBuf;
+        for (int i = 0; i < 4; i++) { state[i] = 0; }
+        int rc = XInputGetState(this.pidx, state);
+        if (rc != 0) {
+            this.connFlag = false;
+            return false;
+        }
+        this.connFlag = true;
+        int low = state[0];
+        int high = state[1];
+        this.pkt = low & 0xFFFFFFFF;
+        int top = (low >> 32) & 0xFFFFFFFF;
+        this.btns = top & 0xFFFF;
+        this.trigL = (top >> 16) & 0xFF;
+        this.trigR = (top >> 24) & 0xFF;
+        int rawLX = high & 0xFFFF;
+        if (rawLX >= 32768) { rawLX = rawLX - 65536; }
+        this.stLX = rawLX;
+        int rawLY = (high >> 16) & 0xFFFF;
+        if (rawLY >= 32768) { rawLY = rawLY - 65536; }
+        this.stLY = rawLY;
+        int rawRX = (high >> 32) & 0xFFFF;
+        if (rawRX >= 32768) { rawRX = rawRX - 65536; }
+        this.stRX = rawRX;
+        int rawRY = (high >> 48) & 0xFFFF;
+        if (rawRY >= 32768) { rawRY = rawRY - 65536; }
+        this.stRY = rawRY;
+        return true;
+    }
+
+    public bool connected() { return this.connFlag; }
+
+    public int packet() { return this.pkt; }
+
+    public bool pressedA() { return (this.btns & XINPUT_GAMEPAD_A) != 0; }
+
+    public bool pressedB() { return (this.btns & XINPUT_GAMEPAD_B) != 0; }
+
+    public bool pressedX() { return (this.btns & XINPUT_GAMEPAD_X) != 0; }
+
+    public bool pressedY() { return (this.btns & XINPUT_GAMEPAD_Y) != 0; }
+
+    public bool pressedStart() { return (this.btns & XINPUT_GAMEPAD_START) != 0; }
+
+    public bool pressedBack() { return (this.btns & XINPUT_GAMEPAD_BACK) != 0; }
+
+    public bool pressedLeftShoulder() { return (this.btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0; }
+
+    public bool pressedRightShoulder() { return (this.btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0; }
+
+    public bool pressedDpadUp() { return (this.btns & XINPUT_GAMEPAD_DPAD_UP) != 0; }
+
+    public bool pressedDpadDown() { return (this.btns & XINPUT_GAMEPAD_DPAD_DOWN) != 0; }
+
+    public bool pressedDpadLeft() { return (this.btns & XINPUT_GAMEPAD_DPAD_LEFT) != 0; }
+
+    public bool pressedDpadRight() { return (this.btns & XINPUT_GAMEPAD_DPAD_RIGHT) != 0; }
+
+    public bool pressedLeftThumb() { return (this.btns & XINPUT_GAMEPAD_LEFT_THUMB) != 0; }
+
+    public bool pressedRightThumb() { return (this.btns & XINPUT_GAMEPAD_RIGHT_THUMB) != 0; }
+
+    public int leftTrigger() {
+        if (this.trigL <= XINPUT_GAMEPAD_TRIGGER_THRESHOLD) { return 0; }
+        return this.trigL;
+    }
+
+    public int rightTrigger() {
+        if (this.trigR <= XINPUT_GAMEPAD_TRIGGER_THRESHOLD) { return 0; }
+        return this.trigR;
+    }
+
+    public int thumbLX() { return this.stLX; }
+
+    public int thumbLY() { return this.stLY; }
+
+    public int thumbRX() { return this.stRX; }
+
+    public int thumbRY() { return this.stRY; }
+
+    public int thumbLXDead() {
+        int v = this.stLX;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public int thumbLYDead() {
+        int v = this.stLY;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public int thumbRXDead() {
+        int v = this.stRX;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public int thumbRYDead() {
+        int v = this.stRY;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public void setRumble(int leftMotor, int rightMotor) {
+        if (leftMotor < 0) { leftMotor = 0; }
+        if (leftMotor > 65535) { leftMotor = 65535; }
+        if (rightMotor < 0) { rightMotor = 0; }
+        if (rightMotor > 65535) { rightMotor = 65535; }
+        if (this.pidx < 0 || this.pidx > 3) { return; }
+        if (this.connFlag == false) { return; }
+        int[] vib = new int[1];
+        vib[0] = leftMotor | (rightMotor << 16);
+        XInputSetState(this.pidx, vib);
+    }
+
+    public void stopRumble() {
+        this.setRumble(0, 0);
+    }
+
+    public void destroy() {
+        this.connFlag = false;
+        this.pkt = 0;
+        this.btns = 0;
+        this.trigL = 0;
+        this.trigR = 0;
+        this.stLX = 0;
+        this.stLY = 0;
+        this.stRX = 0;
+        this.stRY = 0;
+        this.stateBuf = new int[4];
+    }
+}
+
+// Connected-pad count: poll slots 0..3 (XUSER_MAX_COUNT) and count hits.
+public int xinputPadCount() {
+    int total = 0;
+    for (int i = 0; i < 4; i++) {
+        XInputPad pad = new XInputPad(i);
+        if (pad.poll()) { total++; }
+    }
+    return total;
+}
+
+// True when at least one pad is connected (early-out, no full sweep).
+public bool xinputAnyConnected() {
+    for (int i = 0; i < 4; i++) {
+        XInputPad pad = new XInputPad(i);
+        if (pad.poll()) { return true; }
+    }
+    return false;
+}

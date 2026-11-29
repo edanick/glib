@@ -1,0 +1,112 @@
+mod export glib;
+
+// game.sr -- Game: entity list plus camera plus fullscreen plus loop.
+//
+// Owns the entity list AND the camera AND the input state plus the
+// focused entity. The entity list starts empty
+// (GameObject[] entities = []): push on an uninitialized array faults,
+// so the constructor always allocates it. The camera is constructed with
+// the game size, so camera() never returns null before destroy(). The
+// input state is constructed ready, so input() never returns null.
+// The focus starts empty; setFocused(null) clears it, so focus handling
+// is null-safe.
+// run() is an M1 headless-safe stub (printline plus return): window plus
+// swapchain setup through vulkan.qs lands with the render layer, never
+// here. This file declares NO free functions, so the flat-dispatch rule
+// needs no audit here. No #on regions, no vk* grants, no sibling
+// imports: the glib.qs bundle merges every src/*.sr flat.
+//
+// Memory safety: remove() rebuilds into a fresh array instead of
+// shifting in place; entityAt() returns null past the ends (callers
+// null-check); add()/remove() ignore null entities. close()/destroy()
+// are unconditional teardown blocks, so partial setup plus repeat calls
+// are safe.
+
+class Game {
+    private string gameTitle;
+    private int gameWidth;
+    private int gameHeight;
+    private bool fullscreenFlag;
+    private bool closedFlag;
+    private GameObject[] entities;
+    private Camera gameCamera;
+    private InputState gameInput;
+    private GameObject gameFocus;
+
+    construct(string title, int width, int height) {
+        if (width < 0) { width = 0; }
+        if (height < 0) { height = 0; }
+        this.gameTitle = title;
+        this.gameWidth = width;
+        this.gameHeight = height;
+        this.fullscreenFlag = false;
+        this.closedFlag = false;
+        this.entities = [];
+        this.gameCamera = new Camera(0, 0, width, height);
+        this.gameInput = new InputState();
+        this.gameFocus = null;
+    }
+
+    public string title() { return this.gameTitle; }
+
+    public int width() { return this.gameWidth; }
+
+    public int height() { return this.gameHeight; }
+
+    public bool isFullscreen() { return this.fullscreenFlag; }
+
+    public void setFullscreen(bool isFullscreen) {
+        this.fullscreenFlag = isFullscreen;
+    }
+
+    public bool isClosed() { return this.closedFlag; }
+
+    public Camera camera() { return this.gameCamera; }
+
+    public InputState input() { return this.gameInput; }
+
+    public GameObject focusedEntity() { return this.gameFocus; }
+
+    public void setFocused(GameObject entity) {
+        if (entity == null) {
+            this.gameFocus = null;
+            return;
+        }
+        this.gameFocus = entity;
+    }
+
+    public void add(GameObject entity) {
+        if (entity == null) { return; }
+        this.entities.push(entity);
+    }
+
+    public void remove(GameObject entity) {
+        if (entity == null) { return; }
+        GameObject[] kept = [];
+        for (int i = 0; i < this.entities.length; i++) {
+            if (this.entities[i] == entity) { continue; }
+            kept.push(this.entities[i]);
+        }
+        this.entities = kept;
+    }
+
+    public int entityCount() { return this.entities.length; }
+
+    public GameObject entityAt(int index) {
+        if (index < 0 || index >= this.entities.length) { return null; }
+        return this.entities[index];
+    }
+
+    public void run() {
+        printline("glib game run: headless stub, no window yet (M1 core only).");
+    }
+
+    public void close() {
+        this.closedFlag = true;
+    }
+
+    public void destroy() {
+        this.closedFlag = true;
+        this.entities = [];
+    }
+}

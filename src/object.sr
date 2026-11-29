@@ -1,0 +1,127 @@
+mod export glib;
+
+// object.sr -- GameObject base: name, position, visibility, size, hitbox, update/draw.
+//
+// Every gameplay entity in the library inherits this class
+// (class X : GameObject) and calls super(objectName, x, y) first in its
+// constructor. Position is plain ints; world coordinates may be negative,
+// so no clamping applies here. The name defaults to "object" when the
+// caller passes an empty string, so name() never returns a blank.
+// Size defaults to 32x32; setSize() clamps negatives to zero, mirroring
+// the Camera/Control convention. hitbox() snapshots the current rect;
+// overlaps() applies the strict AABB rule (edges merely touching do NOT
+// count); onHit() is the no-op collision hook subclasses override.
+// This file declares NO free functions, so the flat-dispatch rule needs
+// no audit here (the glibKind* tags below are data, same as the MOVE_*
+// names in input.sr). No #on regions, no vk* grants, no sibling imports:
+// the glib.qs bundle merges every src/*.sr flat.
+//
+// Collision flavor tags (read-only int globals: constness by construction).
+// Each subclass constructor pins its own tag once via setObjectKind(); the
+// collide.sr sweep reads objectKind() and downcasts with `as` (a no-op
+// pointer retype, exact because the tag is constructor-pinned and never
+// rewritten). Npc is untouched by the collision step, so live Npc
+// instances keep glibKindObject and collide as plain objects. Method
+// dispatch in Silver is static on the receiver compile-time class, so the
+// sweep cannot reach overrides through GameObject handles any other way;
+// this mirrors the gui controlKind() pattern.
+//
+// Memory safety: destroy() is one unconditional teardown block (drops
+// visibility, marks dead) so it is null-safe and idempotent across
+// partial setup and repeat calls. draw() is an M1 no-op stub: per-frame
+// dispatch through vulkan.qs lands with the render layer, never here.
+// overlaps()/onHit() null-check first, so null partners are safe.
+
+int glibKindObject = 0;
+int glibKindCharacter = 1;
+int glibKindPlayer = 2;
+int glibKindNpc = 3;
+int glibKindProjectile = 4;
+
+class GameObject {
+    private int ox;
+    private int oy;
+    private int ow;
+    private int oh;
+    private string oname;
+    private bool visFlag;
+    private bool deadFlag;
+    private int okind;
+
+    construct(string objectName, int x, int y) {
+        if (objectName == "") { objectName = "object"; }
+        this.ox = x;
+        this.oy = y;
+        this.ow = 32;
+        this.oh = 32;
+        this.oname = objectName;
+        this.visFlag = true;
+        this.deadFlag = false;
+        this.okind = glibKindObject;
+    }
+
+    public string name() { return this.oname; }
+
+    public int x() { return this.ox; }
+
+    public int y() { return this.oy; }
+
+    public void setPosition(int x, int y) {
+        this.ox = x;
+        this.oy = y;
+    }
+
+    public int width() { return this.ow; }
+
+    public int height() { return this.oh; }
+
+    public void setSize(int width, int height) {
+        if (width < 0) { width = 0; }
+        if (height < 0) { height = 0; }
+        this.ow = width;
+        this.oh = height;
+    }
+
+    public bool visible() { return this.visFlag; }
+
+    public void setVisible(bool isVisible) { this.visFlag = isVisible; }
+
+    public bool isDestroyed() { return this.deadFlag; }
+
+    public int objectKind() { return this.okind; }
+
+    public void setObjectKind(int objectKind) {
+        if (objectKind < 0) { objectKind = 0; }
+        this.okind = objectKind;
+    }
+
+    public Hitbox hitbox() { return new Hitbox(this.ox, this.oy, this.ow, this.oh); }
+
+    // Strict AABB: a shared edge or corner touch is NOT an overlap; only a
+    // positive-area intersection counts. Null partners never overlap.
+    public bool overlaps(GameObject other) {
+        if (other == null) { return false; }
+        Hitbox mine = this.hitbox();
+        Hitbox theirs = other.hitbox();
+        return mine.intersects(theirs);
+    }
+
+    // Collision hook: the collide.sr sweep calls this both directions on
+    // every overlapping pair (after downcasting to the concrete class, so
+    // overrides run). Base is a null-safe no-op.
+    public void onHit(GameObject other) {
+        if (other == null) { return; }
+    }
+
+    public void update(double deltaTime) {
+        this.setPosition(this.x(), this.y());
+    }
+
+    public void draw() {
+    }
+
+    public void destroy() {
+        this.visFlag = false;
+        this.deadFlag = true;
+    }
+}

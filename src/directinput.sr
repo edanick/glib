@@ -1,0 +1,430 @@
+mod export glib;
+
+import { joyGetPosEx, joyGetDevCapsA } from winmm;
+
+// directinput.sr -- legacy-joystick gamepad binding behind the friendly
+// DirectPad wrapper. Poll-first design (same idiom as XInputPad):
+// construct + poll, then read buttons/hat/sticks; packet() counts polls
+// whose snapshot differs from the previous one, so consumers can skip
+// work when input is steady. Disconnected pads (headless CI, unplugged
+// pad, or silveri where natives resolve null) keep last raw readings,
+// report hat -1, deadzoned sticks 0, and poll() false -- never a crash.
+//
+// WHY WINMM AND NOT REAL DIRECTINPUT8 (COM verdict, probed not assumed):
+// DirectInput8 is COM: dinput8.dll exports exactly one flat function,
+// DirectInput8Create (dinput.h:2459), and every further call
+// (EnumDevices/CreateDevice/SetDataFormat/Acquire/GetDeviceState) is a
+// PURE vtable slot behind (p)->lpVtbl (dinput.h:2379-2448,
+// DECLARE_INTERFACE_ for IDirectInput8A/W). A scratch probe
+// (D:\symbiosis_tmp\opencode\dinput-probe\com.sr, out-of-repo) calls
+// DirectInput8Create with IID_IDirectInput8W and gets rc=0 plus a
+// non-null iface pointer -- creation is reachable -- but Silver cannot
+// make the single vtable call the task demands: native calls resolve by
+// imported export NAME into the PE import table (DOCS/209 "How it
+// works"), and the only indirect-call form in the language is
+// void()-with-zero-args for Silver closures (DOCS/252 G1-G3), which can
+// carry neither a this-pointer/args nor an HRESULT. So device
+// enumeration, DIDEVICEINSTANCE reads, and DIJOYSTATE2 polling are
+// inexpressible, and this module binds the flat WinMM joystick API
+// (winmm.dll, inbox since Win2000) instead. Investigated-but-unused
+// DirectInput8 layouts, verified against dinput.h, for the record:
+// DIJOYSTATE2 is 220 bytes (6 LONG axes @0, 2 LONG sliders @24, 4 DWORD
+// POV @32, 128 BYTE buttons @48, 36 LONG vel/accel/force @176);
+// DIDEVICEINSTANCE_DX3A starts dwSize @0, guidInstance @4, guidProduct
+// @20, dwDevType @36, tszInstanceName @40. None of it is coded here
+// because no Silver spelling can reach it.
+//
+// Sources (numbers verified, not trusted from memory):
+//   [1] llvm-mingw joystickapi.h + mmsyscom.h on this box
+//       (.../llvm-mingw-20260519-msvcrt-x86_64/include/):
+//       JOY_RETURNX 0x1, RETURNY 0x2, RETURNZ 0x4, RETURNR 0x8,
+//       RETURNU 0x10, RETURNV 0x20, RETURNPOV 0x40, RETURNBUTTONS 0x80,
+//       RETURNALL 0xFF, JOY_POVCENTERED ((WORD)-1),
+//       POVFORWARD 0, POVRIGHT 9000, POVBACKWARD 18000, POVLEFT 27000,
+//       JOYSTICKID1 0, JOYSTICKID2 1, JOYERR_BASE 160 (PARMS 165,
+//       NOCANDO 166, UNPLUGGED 167), MMSYSERR_NOERROR 0,
+//       MMSYSERR_BADDEVICEID (BASE+2), MAXPNAMELEN 32,
+//       MAX_JOYSTICKOEMVXDNAME 260,
+//       JOYINFOEX { 13 DWORDs: size, flags, X, Y, Z, R, U, V,
+//                   buttons, buttonNumber, POV, reserved1, reserved2 },
+//       JOYCAPSA { WORD mid/pid; CHAR pname[32]; 19 UINTs
+//                  (Xmin/Xmax/Ymin/Ymax/Zmin/Zmax @36..56,
+//                  numButtons @60, periodMin/Max, Rmin/Rmax @72/76,
+//                  Umin/Umax @80/84, Vmin/Vmax @88/92, caps @96,
+//                  maxAxes @100, numAxes @104, maxButtons @108);
+//                  CHAR regKey[32] @112; CHAR oemVxD[260] @144;
+//                  404 bytes total },
+//       MMRESULT joyGetPosEx(UINT id, LPJOYINFOEX info),
+//       MMRESULT joyGetDevCapsA(UINT id, LPJOYCAPSA caps, UINT size).
+//   [2] Microsoft Learn: joyGetPosEx reference
+//       (learn.microsoft.com/en-us/windows/win32/api/joystickapi/
+//       nf-joystickapi-joygetposex): uJoyID 0..15, caller MUST preset
+//       dwSize + dwFlags or the call fails, JOYERR_NOERROR 0 on
+//       success, UNPLUGGED / BADDEVICEID / PARMS otherwise, DLL
+//       Winmm.dll.
+//   [3] Microsoft Learn: JOYINFOEX reference (ns-joystickapi-joyinfoex):
+//       13-DWORD field order above, dwButtons is any combination of
+//       JOY_BUTTON n (n = 1..32), dwPOV 0..35900 hundredths of degrees
+//       or centered, reserved1/2 are do-not-use, members without a
+//       matching dwFlags bit read zero.
+//   [4] Microsoft Learn: joyGetDevCapsA reference
+//       (nf-joystickapi-joygetdevcapsa): ANSI pick (Silver strings are
+//       ANSI), cbjc MUST be the exact struct size, DLL Winmm.dll.
+//       joyGetNumDevs is deliberately NOT bound: Learn defines it as
+//       the number of devices SUPPORTED by the driver, not the number
+//       connected, so polling ids 0..15 (xinputPadCount precedent) is
+//       the honest connected count.
+//
+// FFI layout (vulkan.sr qword-slot rules): Silver int[] slots are 8-byte
+// qwords, little-endian, zeroed fresh. JOYINFOEX is 52 bytes = int[7]
+// (56 bytes; MEMORY_SAFETY: oversize over exact, never undersize):
+// slot0 = size u32 @0 + flags u32 @4 (preset 52 | (255 << 32) before
+// every call, per [2]); slot1 = X @8 + Y @12; slot2 = Z @16 + R @20;
+// slot3 = U @24 + V @28; slot4 = buttons @32 + buttonNumber @36;
+// slot5 = POV @40 + reserved1 @44; slot6 = reserved2 @48 (+4 spare).
+// All reads are DWORDs (non-negative), so no sign extension is needed --
+// shifts are masked after shifting either way. JOYCAPSA is 404 bytes =
+// int[51] (408 bytes oversize): wXmin @36 = (slot4 >> 32), wXmax @40 =
+// slot5 low, wYmin @44 = (slot5 >> 32), wYmax @48 = slot6 low,
+// wZmin @52 = (slot6 >> 32), wZmax @56 = slot7 low, wNumButtons @60 =
+// (slot7 >> 32), wRmin @72 = slot9 low, wRmax @76 = (slot9 >> 32),
+// wUmin @80 = slot10 low, wUmax @84 = (slot10 >> 32), wVmin @88 =
+// slot11 low, wVmax @92 = (slot11 >> 32). Axis center = (min + max) / 2
+// (pure int math on non-negative UINTs, never overflows int64); a
+// degenerate 0/0 range centers at 0 so absent axes read neutral instead
+// of full-throw. STICK_DEADZONE 2048 is a binding convention (~3% of the
+// 0..65535 throw): WinMM publishes no SDK deadzone constant (thresholds
+// are driver-set via joySetThreshold), so the value lives in the
+// read-only global below, not at call sites.
+//
+// Bundle rules: NO #on/#off regions anywhere in this file (bundles lex
+// raw -- one marker breaks every consumer); NO sibling imports and NO
+// vk*/other grants (the winmm single-export grants above are the only
+// native bridge here, per DOCS/254). silveri resolves natives to null:
+// joyGetPosEx returns null rc, null != 0 reads true, so poll() takes the
+// disconnected path before any caps call and every query stays at its
+// zero value -- the compiled --os windows exe is the proof path (same
+// precedent as vulkan.qs natives under silveri).
+// Flat-bundle audit (grep over the repo, Oct 2026): DirectPad,
+// directPadCount, directAnyConnected, and every DIRECT_* global below
+// appear nowhere else. Method names are receiver-dispatched and exempt.
+// Facts live in these read-only globals only (constness by construction:
+// never reassigned, no setters).
+
+int DIRECT_JOY_MAX_DEVICES = 16;
+int DIRECT_JOY_RETURNALL = 255;
+int DIRECT_JOYINFOEX_SIZE = 52;
+int DIRECT_JOYCAPSA_SIZE = 404;
+int DIRECT_BUTTON_COUNT = 32;
+int DIRECT_STICK_CENTER = 32768;
+int DIRECT_STICK_DEADZONE = 2048;
+int DIRECT_POV_FORWARD = 0;
+int DIRECT_POV_RIGHT = 9000;
+int DIRECT_POV_BACKWARD = 18000;
+int DIRECT_POV_LEFT = 27000;
+int DIRECT_HAT_CENTERED = -1;
+
+// DirectPad -- one WinMM joystick id (0..15). Construct clamps the id;
+// poll refreshes connected/packet/state and returns connected. All
+// queries read the last poll; before the first poll (or while
+// disconnected) buttons read false, raw sticks 0, hat -1, deadzoned
+// sticks 0, packet 0. A failed poll keeps the previous raw snapshot
+// (XInputPad precedent) and clears connected only.
+class DirectPad {
+    private int didx;
+    private bool connFlag;
+    private int pkt;
+    private int btns;
+    private int btnNum;
+    private int ax;
+    private int ay;
+    private int az;
+    private int ar;
+    private int au;
+    private int av;
+    private int pov;
+    private int cxc;
+    private int cyc;
+    private int czc;
+    private int crc;
+    private int cuc;
+    private int cvc;
+    private int btnCount;
+    private bool capsDone;
+    private int pb;
+    private int pax;
+    private int pay;
+    private int paz;
+    private int par;
+    private int pau;
+    private int pav;
+    private int ppov;
+
+    construct(int deviceIndex) {
+        if (deviceIndex < 0) { deviceIndex = 0; }
+        if (deviceIndex > 15) { deviceIndex = 15; }
+        this.didx = deviceIndex;
+        this.connFlag = false;
+        this.pkt = 0;
+        this.btns = 0;
+        this.btnNum = 0;
+        this.ax = 0;
+        this.ay = 0;
+        this.az = 0;
+        this.ar = 0;
+        this.au = 0;
+        this.av = 0;
+        this.pov = 65535;
+        this.cxc = 32768;
+        this.cyc = 32768;
+        this.czc = 32768;
+        this.crc = 32768;
+        this.cuc = 32768;
+        this.cvc = 32768;
+        this.btnCount = 32;
+        this.capsDone = false;
+        this.pb = 0;
+        this.pax = 0;
+        this.pay = 0;
+        this.paz = 0;
+        this.par = 0;
+        this.pau = 0;
+        this.pav = 0;
+        this.ppov = 65535;
+    }
+
+    public bool poll() {
+        int[] info = new int[7];
+        info[0] = 52 | (255 << 32);
+        int rc = joyGetPosEx(this.didx, info);
+        if (rc != 0) {
+            this.connFlag = false;
+            return false;
+        }
+        this.connFlag = true;
+        int s1 = info[1];
+        int s2 = info[2];
+        int s3 = info[3];
+        int s4 = info[4];
+        int s5 = info[5];
+        this.ax = s1 & 0xFFFFFFFF;
+        this.ay = (s1 >> 32) & 0xFFFFFFFF;
+        this.az = s2 & 0xFFFFFFFF;
+        this.ar = (s2 >> 32) & 0xFFFFFFFF;
+        this.au = s3 & 0xFFFFFFFF;
+        this.av = (s3 >> 32) & 0xFFFFFFFF;
+        this.btns = s4 & 0xFFFFFFFF;
+        this.btnNum = (s4 >> 32) & 0xFFFFFFFF;
+        this.pov = s5 & 0xFFFFFFFF;
+        if (this.capsDone == false) {
+            int[] caps = new int[51];
+            int capRc = joyGetDevCapsA(this.didx, caps, 404);
+            if (capRc == 0) {
+                int cs4 = caps[4];
+                int cs5 = caps[5];
+                int cs6 = caps[6];
+                int cs7 = caps[7];
+                int cs9 = caps[9];
+                int cs10 = caps[10];
+                int cs11 = caps[11];
+                int xmin = (cs4 >> 32) & 0xFFFFFFFF;
+                int xmax = cs5 & 0xFFFFFFFF;
+                int ymin = (cs5 >> 32) & 0xFFFFFFFF;
+                int ymax = cs6 & 0xFFFFFFFF;
+                int zmin = (cs6 >> 32) & 0xFFFFFFFF;
+                int zmax = cs7 & 0xFFFFFFFF;
+                int nb = (cs7 >> 32) & 0xFFFFFFFF;
+                int rmin = cs9 & 0xFFFFFFFF;
+                int rmax = (cs9 >> 32) & 0xFFFFFFFF;
+                int umin = cs10 & 0xFFFFFFFF;
+                int umax = (cs10 >> 32) & 0xFFFFFFFF;
+                int vmin = cs11 & 0xFFFFFFFF;
+                int vmax = (cs11 >> 32) & 0xFFFFFFFF;
+                this.cxc = (xmin + xmax) / 2;
+                this.cyc = (ymin + ymax) / 2;
+                this.czc = (zmin + zmax) / 2;
+                this.crc = (rmin + rmax) / 2;
+                this.cuc = (umin + umax) / 2;
+                this.cvc = (vmin + vmax) / 2;
+                if (nb > 32) { nb = 32; }
+                this.btnCount = nb;
+            }
+            this.capsDone = true;
+        }
+        if (this.btns != this.pb || this.ax != this.pax || this.ay != this.pay || this.az != this.paz || this.ar != this.par || this.au != this.pau || this.av != this.pav || this.pov != this.ppov) {
+            this.pkt++;
+        }
+        this.pb = this.btns;
+        this.pax = this.ax;
+        this.pay = this.ay;
+        this.paz = this.az;
+        this.par = this.ar;
+        this.pau = this.au;
+        this.pav = this.av;
+        this.ppov = this.pov;
+        return true;
+    }
+
+    public bool connected() { return this.connFlag; }
+
+    public int packet() { return this.pkt; }
+
+    public int buttons() { return this.btns; }
+
+    public bool pressedButton(int buttonNumber) {
+        if (buttonNumber < 1 || buttonNumber > 32) { return false; }
+        if (buttonNumber > this.btnCount) { return false; }
+        int mask = 1 << (buttonNumber - 1);
+        return (this.btns & mask) != 0;
+    }
+
+    public int buttonNumber() { return this.btnNum; }
+
+    public int hat() {
+        if (this.pov == 65535) { return -1; }
+        return this.pov;
+    }
+
+    public bool hatUp() {
+        int h = this.hat();
+        if (h == -1) { return false; }
+        if (h >= 31500 || h <= 4500) { return true; }
+        return false;
+    }
+
+    public bool hatRight() {
+        int h = this.hat();
+        if (h == -1) { return false; }
+        if (h >= 4500 && h <= 13500) { return true; }
+        return false;
+    }
+
+    public bool hatDown() {
+        int h = this.hat();
+        if (h == -1) { return false; }
+        if (h >= 13500 && h <= 22500) { return true; }
+        return false;
+    }
+
+    public bool hatLeft() {
+        int h = this.hat();
+        if (h == -1) { return false; }
+        if (h >= 22500 && h <= 31500) { return true; }
+        return false;
+    }
+
+    public int stickX() { return this.ax; }
+
+    public int stickY() { return this.ay; }
+
+    public int stickZ() { return this.az; }
+
+    public int stickR() { return this.ar; }
+
+    public int stickU() { return this.au; }
+
+    public int stickV() { return this.av; }
+
+    public int stickXDead() {
+        if (this.connFlag == false) { return 0; }
+        int v = this.ax - this.cxc;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= DIRECT_STICK_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public int stickYDead() {
+        if (this.connFlag == false) { return 0; }
+        int v = this.ay - this.cyc;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= DIRECT_STICK_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public int stickZDead() {
+        if (this.connFlag == false) { return 0; }
+        int v = this.az - this.czc;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= DIRECT_STICK_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public int stickRDead() {
+        if (this.connFlag == false) { return 0; }
+        int v = this.ar - this.crc;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= DIRECT_STICK_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public int stickUDead() {
+        if (this.connFlag == false) { return 0; }
+        int v = this.au - this.cuc;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= DIRECT_STICK_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public int stickVDead() {
+        if (this.connFlag == false) { return 0; }
+        int v = this.av - this.cvc;
+        int m = v;
+        if (m < 0) { m = 0 - m; }
+        if (m <= DIRECT_STICK_DEADZONE) { return 0; }
+        return v;
+    }
+
+    public void destroy() {
+        this.connFlag = false;
+        this.pkt = 0;
+        this.btns = 0;
+        this.btnNum = 0;
+        this.ax = 0;
+        this.ay = 0;
+        this.az = 0;
+        this.ar = 0;
+        this.au = 0;
+        this.av = 0;
+        this.pov = 65535;
+        this.cxc = 32768;
+        this.cyc = 32768;
+        this.czc = 32768;
+        this.crc = 32768;
+        this.cuc = 32768;
+        this.cvc = 32768;
+        this.btnCount = 32;
+        this.capsDone = false;
+        this.pb = 0;
+        this.pax = 0;
+        this.pay = 0;
+        this.paz = 0;
+        this.par = 0;
+        this.pau = 0;
+        this.pav = 0;
+        this.ppov = 65535;
+    }
+}
+
+// Connected-pad count: poll ids 0..15 (Learn uJoyID range) and count hits.
+public int directPadCount() {
+    int total = 0;
+    for (int i = 0; i < DIRECT_JOY_MAX_DEVICES; i++) {
+        DirectPad pad = new DirectPad(i);
+        if (pad.poll()) { total++; }
+    }
+    return total;
+}
+
+// True when at least one pad is connected (early-out, no full sweep).
+public bool directAnyConnected() {
+    for (int i = 0; i < DIRECT_JOY_MAX_DEVICES; i++) {
+        DirectPad pad = new DirectPad(i);
+        if (pad.poll()) { return true; }
+    }
+    return false;
+}

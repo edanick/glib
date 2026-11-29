@@ -1,0 +1,251 @@
+mod export glib;
+
+// audio.sr -- Audio (Opus playback handle, REAL framing via opus.qs).
+//
+// Decode happens once at load time; play()/stop()/pause()/resume() are
+// thin wrappers, no per-frame decode. A path ending in ".opus"
+// (whole-string endsWith check) runs the REAL opus.qs framing parse
+// through opusDecode (opus-codec/build/opus.qs, pure Silver, no grants):
+// channel count, sample rate (48 kHz internal rate), total frames,
+// duration seconds (whole seconds, int division, fractional frames
+// dropped — int by design: silverc 0.7.9 mangles every double-typed
+// method result at the call boundary (verified by probe: int64 bits
+// re-converted numerically, so 30.0 arrives as 4.6e18), while int
+// getters verify exactly; totalFrames/sampleRate stay exact so no
+// information is lost), preskip, vendor string, and the framing error
+// code are stored at construct. Non-opus paths (WAV etc.) keep the legacy
+// state-machine behavior exactly (valid, playable flag, isOpus false).
+// Empty path, missing .opus file, or corrupt .opus framing yields an
+// invalid Audio (valid() == false), never a crash; play()/pause()/
+// resume() on an invalid Audio are silent no-ops. Volume is clamped
+// 0..100 (default 80); loop defaults off. Pause keeps position
+// conceptually: playing stops but the paused flag holds the resume
+// point.
+//
+// Decode boundary (v2: CELT PCM flows): Ogg/Opus FRAMING is real (demux,
+// OpusHead/Tags, TOC per packet, granule trim math) AND CELT PAYLOAD bytes
+// -> PCM is real (opus-codec/src/decode.sr OpusTrack.pcm(), pure Silver CELT
+// decode, preskip-trimmed s16 interleaved stereo @48 kHz). The decoded PCM
+// is cached EAGERLY at construct (mirrors asset.sr PngImage caching): a
+// valid CELT-only ".opus" pays one full decode (1501 frames for 30s.opus,
+// 2880000 s16) and then pcmLength()/pcmAt()/hasPcm() are O(1) reads;
+// SILK/hybrid payloads still yield empty PCM with pcmError() == 30
+// (explicit, documented, tested — never a silent fake). pcmState() returns
+// the live OpusTrack.pcmError() passthrough (0 on CELT opus, 30 on
+// SILK/hybrid/invalid, 30 everywhere else for non-opus). Playback itself
+// stays consumer-side (the winmm pump precedent: the library holds data
+// plus state, natives live in demos).
+//
+// This file declares NO free functions, so the flat-dispatch rule needs
+// no audit here (opusDecode/OpusTrack resolve via the manifest imports
+// entry, flat-bundle rule, same as png.qs reuse in asset.sr). No #on
+// regions, no vk* grants, no sibling imports: the glib.qs bundle merges
+// every src/*.sr flat.
+//
+// Memory safety: destroy() is one unconditional teardown block (stops
+// playback, drops the path, drops the cached track, clears all flags
+// and framing facts, restores volume/loop defaults) so it is null-safe
+// and idempotent across partial setup and repeat calls. Framing getters
+// return 0/"" unless isOpus() (framing parsed clean); framingError()
+// is 0 when no opus parse failed (clean opus, non-opus, or empty path)
+// and the live opus error code (20 framing, 21 CRC, 22 head, 23 tags,
+// 24 packet, 25 mapping, 26 file, 27 chained) when an opus parse failed.
+// Under silveri fs.read throws (caught inside opusDecode -> error 26);
+// in compiled Windows exes fs.read works, so demos stay compiled-exe
+// proof.
+
+class Audio {
+    private string apath;
+    private bool validFlag;
+    private bool playingFlag;
+    private bool pausedFlag;
+    private int vol;
+    private bool loopFlag;
+    private bool opusFlag;
+    private int chanCount;
+    private int rateTicks;
+    private int frameTotal;
+    private int skipTicks;
+    private string vendorText;
+    private int frameError;
+    private OpusTrack trackRef;
+    private int[] pcmData;
+
+    construct(string audioPath) {
+        if (audioPath == "") {
+            this.apath = "";
+            this.validFlag = false;
+            this.playingFlag = false;
+            this.pausedFlag = false;
+            this.vol = 80;
+            this.loopFlag = false;
+            this.opusFlag = false;
+            this.chanCount = 0;
+            this.rateTicks = 0;
+            this.frameTotal = 0;
+            this.skipTicks = 0;
+            this.vendorText = "";
+            this.frameError = 0;
+            this.trackRef = null;
+            this.pcmData = new int[0];
+            return;
+        }
+        if (audioPath.endsWith(".opus") == false) {
+            this.apath = audioPath;
+            this.validFlag = true;
+            this.playingFlag = false;
+            this.pausedFlag = false;
+            this.vol = 80;
+            this.loopFlag = false;
+            this.opusFlag = false;
+            this.chanCount = 0;
+            this.rateTicks = 0;
+            this.frameTotal = 0;
+            this.skipTicks = 0;
+            this.vendorText = "";
+            this.frameError = 0;
+            this.trackRef = null;
+            this.pcmData = new int[0];
+            return;
+        }
+        this.apath = audioPath;
+        this.vol = 80;
+        this.loopFlag = false;
+        this.playingFlag = false;
+        this.pausedFlag = false;
+        OpusTrack track = opusDecode(audioPath);
+        this.trackRef = track;
+        this.frameError = track.error();
+        if (track.valid() == false) {
+            this.validFlag = false;
+            this.opusFlag = false;
+            this.chanCount = 0;
+            this.rateTicks = 0;
+            this.frameTotal = 0;
+            this.skipTicks = 0;
+            this.vendorText = "";
+            this.pcmData = new int[0];
+            return;
+        }
+        this.validFlag = true;
+        this.opusFlag = true;
+        this.chanCount = track.channels();
+        this.rateTicks = track.sampleRate();
+        this.frameTotal = track.totalSamples();
+        this.skipTicks = track.preSkip();
+        this.vendorText = track.vendor();
+        if (track.pcmError() == 0) {
+            this.pcmData = track.pcm();
+        } else {
+            this.pcmData = new int[0];
+        }
+    }
+
+    public bool valid() { return this.validFlag; }
+
+    public bool isPlaying() { return this.playingFlag; }
+
+    public string audioPath() { return this.apath; }
+
+    public int volume() { return this.vol; }
+
+    public void setVolume(int volume) {
+        if (volume < 0) { volume = 0; }
+        if (volume > 100) { volume = 100; }
+        this.vol = volume;
+    }
+
+    public bool isLooping() { return this.loopFlag; }
+
+    public void setLooping(bool shouldLoop) { this.loopFlag = shouldLoop; }
+
+    public bool isOpus() { return this.opusFlag; }
+
+    public int channels() {
+        if (this.opusFlag == false) { return 0; }
+        return this.chanCount;
+    }
+
+    public int sampleRate() {
+        if (this.opusFlag == false) { return 0; }
+        return this.rateTicks;
+    }
+
+    public int totalFrames() {
+        if (this.opusFlag == false) { return 0; }
+        return this.frameTotal;
+    }
+
+    public int durationSeconds() {
+        if (this.opusFlag == false) { return 0; }
+        if (this.rateTicks <= 0) { return 0; }
+        return this.frameTotal / this.rateTicks;
+    }
+
+    public string vendor() {
+        if (this.opusFlag == false) { return ""; }
+        return this.vendorText;
+    }
+
+    public int framingError() { return this.frameError; }
+
+    public int pcmState() {
+        if (this.trackRef != null) { return this.trackRef.pcmError(); }
+        return 30;
+    }
+
+    public int pcmLength() { return this.pcmData.length; }
+
+    public int pcmAt(int index) {
+        if (index < 0 || index >= this.pcmData.length) { return 0; }
+        return this.pcmData[index];
+    }
+
+    public bool hasPcm() {
+        if (this.pcmData.length > 0) { return true; }
+        return false;
+    }
+
+    public void play() {
+        if (this.validFlag == false) { return; }
+        this.playingFlag = true;
+        this.pausedFlag = false;
+    }
+
+    public void pause() {
+        if (this.validFlag == false) { return; }
+        if (this.playingFlag == false) { return; }
+        this.playingFlag = false;
+        this.pausedFlag = true;
+    }
+
+    public void resume() {
+        if (this.validFlag == false) { return; }
+        if (this.pausedFlag == false) { return; }
+        this.pausedFlag = false;
+        this.playingFlag = true;
+    }
+
+    public void stop() {
+        this.playingFlag = false;
+        this.pausedFlag = false;
+    }
+
+    public void destroy() {
+        this.apath = "";
+        this.validFlag = false;
+        this.playingFlag = false;
+        this.pausedFlag = false;
+        this.vol = 80;
+        this.loopFlag = false;
+        this.opusFlag = false;
+        this.chanCount = 0;
+        this.rateTicks = 0;
+        this.frameTotal = 0;
+        this.skipTicks = 0;
+        this.vendorText = "";
+        this.frameError = 0;
+        this.trackRef = null;
+        this.pcmData = new int[0];
+    }
+}

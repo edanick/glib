@@ -1,0 +1,93 @@
+mod export glib;
+
+// glib.sr -- facade of the glib module: module declaration plus the index
+// and the bundle notes. This file carries NO logic, NO classes, NO
+// free functions, and NO native grants.
+//
+// The game library is pure Silver rendered through vulkan.qs, plus two
+// gamepad bindings: the xinput grant set (XInputGetState/XInputSetState)
+// lives in xinput.sr, and the winmm joystick grant set
+// (joyGetPosEx/joyGetDevCapsA) lives in directinput.sr, and this manifest
+// declares those modules only so consumers resolve them per target OS
+// (XInput1_4.dll / winmm.dll on Windows, a libX11.so.6 compile-only
+// placeholder on Linux -- the game is Windows-only and pad calls never
+// execute on Linux). The vulkan1
+// grant set itself lives in vulkan.qs (re-declared here for per-OS
+// resolution: vulkan-1.dll on Windows, libvulkan.so.1 on Linux).
+// Audio natives (if any) belong behind the vulkan.qs path too;
+// glib adds NO other native bridge.
+//
+// Bundle model (same split model as vulkan-silver S8): every src/*.sr file
+// declares mod export glib, compilation merges all module items flat, and
+// cross-module calls resolve by bare name plus arity. Rule: every
+// top-level free-function name MUST stay globally unique across all
+// modules. Method names are exempt (receiver-typed dispatch). Internal
+// helpers use glib-prefixed bare names; future modules MUST keep names
+// globally unique and audit before each release.
+// Region markers are FORBIDDEN in all src files: bundle sources lex raw
+// and never preprocess, so one marker breaks every consumer build.
+// OS differences live in per-OS DATA constants picked by the caller;
+// there is no OS-name branching anywhere in this library.
+//
+// Module index (M1 core, landed):
+//   object.sr     (GameObject base: name, position, visible, update/draw)
+//   camera.sr     (Camera: rect plus follow target, pure data, no OS calls)
+//   input.sr      (default key map: KEY_* codes plus MOVE_* names, plus
+//                    InputState held-key set: setKeyDown/setKeyUp/isDown/clear)
+//   movement.sr   (WASD math: baseMoveSpeed/sprintMoveSpeed plus moveWithInput)
+//   asset.sr      (Asset: PNG load handle, valid() guard, idempotent destroy)
+//   asset.sr real (Asset REAL decode via png.qs pngDecode: imageWidth/
+//                    imageHeight (0 when invalid) plus decoded plus error
+//                    passthrough plus redAt/greenAt/blueAt/alphaAt (0 past
+//                    ends / when invalid); missing/corrupt/unsupported ->
+//                    valid() == false, never crash; destroy resets to
+//                    empty path plus dims 0 plus error 10)
+ //   audio.sr      (Audio: Opus playback handle, play/stop, idempotent destroy)
+ //   audio.sr ext  (Audio surface: volume 0..100 plus loop plus pause/resume)
+ //   audio.sr opus (Audio REAL framing via opus.qs opusDecode on ".opus"
+ //                    paths: channels/sampleRate/totalFrames/durationSeconds/
+ //                    vendor/framingError plus isOpus plus pcmState live
+ //                    boundary passthrough (0 CELT, 30 SILK/hybrid/other);
+ //                    non-opus keeps stub state machine; empty/missing/corrupt
+ //                    -> valid() == false)
+ //   audio.sr pcm  (Audio REAL CELT PCM via OpusTrack.pcm(), cached eager at
+ //                    construct: pcmLength/pcmAt(s16 passthrough, 0 past ends
+ //                    or when not-opus)/hasPcm; SILK/hybrid stay empty+30)
+//   player.sr     (Player plus Character plus Npc, each a GameObject child)
+//   player.sr ext (health 100 plus takeDamage plus isAlive plus onHit,
+//                    Character plus Player only, Npc untouched)
+//   projectile.sr (Projectile: GameObject plus velocity, moves in update)
+//   projectile.sr ext (damage 10 plus spent flag, one-hit on Character/Player)
+//   object.sr ext (collision surface: size 32x32 plus hitbox plus strict
+//                    overlaps plus onHit hook plus constructor-pinned kind tags)
+//   collide.sr    (Hitbox plus glibOverlap plus glibCollideAll sweep plus
+//                    glibStrikeTarget dispatch, pure math, no OS calls)
+//   xinput.sr     (XInputPad gamepad binding over XInput1_4.dll: poll plus
+//                    connected/packet plus pressedA/B/X/Y/start/back/
+//                    shoulders/dpad/thumb queries plus deadzoned triggers
+//                    plus raw/deadzoned thumb sticks plus rumble; read-only
+//                    XINPUT_GAMEPAD_* button/deadzone globals plus
+//                    xinputPadCount/xinputAnyConnected free functions;
+//                    disconnected reads false/0, rumble then is a no-op)
+//   directinput.sr (DirectPad legacy-joystick binding over winmm.dll:
+//                    poll plus connected/packet plus buttons/buttonNumber
+//                    plus hat angle plus hatUp/Right/Down/Left sectors plus
+//                    raw/deadzoned 6-axis sticks with caps-cached centers;
+//                    read-only DIRECT_* id/flag/size/button/stick/POV
+//                    globals plus directPadCount/directAnyConnected free
+//                    functions; real DirectInput8 is COM vtable-only and
+//                    inexpressible in Silver, hence WinMM -- see the file
+//                    header; disconnected reads false/-1/0)
+//   game.sr       (Game: entity list plus camera plus fullscreen plus loop)
+//   sprite.sr     (SpriteFrame plus SpriteSheet: uniform grid regions over one Asset path)
+//   sprite.sr ext (spriteSheetFromAsset free function: SpriteSheet sized
+//                    from REAL Asset dims instead of caller-passed size;
+//                    null/invalid source -> invalid sheet, never crash)
+//
+// Style rules (from SPEC S9): machine state is private plus short
+// (ox/oy/cx/cy/cw/ch, apath, flags); every public signature uses full
+// words (objectName, assetPath, width, height, isFullscreen, deltaTime,
+// velocityX, velocityY) with x/y always short; loops are
+// for (int i = 0; i < n; i++) with i++; checks are whole-string ==.
+// Teardown (destroy()/close()) is null-safe plus idempotent. Events are
+// void ()-only: handlers read state (x()/y()/text()), take no payload.

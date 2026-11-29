@@ -1,0 +1,156 @@
+mod export glib;
+
+// sprite.sr -- SpriteFrame plus SpriteSheet: uniform-grid PNG regions over one Asset.
+//
+// A sprite sheet is one PNG holding many equal-size frames/tiles in a
+// uniform grid (no spacing, no margin). SpriteSheet stores the sheet path
+// plus the sheet pixel size plus the frame size and derives every frame
+// region by row-major math; SpriteFrame is one resolved region. Pixel
+// decode/upload stays in the Asset/vulkan.qs path (SPEC S4/S8): this file
+// is pure region math, decoded once at load, never per frame. Sample
+// sheet (CC0, URLs only, never vendored): assets/SPRITE_SOURCES.md.
+// Flat-dispatch audit: this file declares ONE free function,
+// spriteSheetFromAsset (public SpriteSheet over a live Asset, sized from
+// REAL asset dims). Audited globally unique: no spriteSheetFromAsset in
+// glib (only SpriteSheet/SpriteFrame/columns/rows/frameAt/regionFor plus
+// glibOverlap/glibStrikeTarget/glibCollideAll/baseMoveSpeed/sprintMoveSpeed/
+// moveWithInput), no sprite* in vulkan.qs (create*/draw*/font*), no sprite*
+// in png.qs (png* only). Method names stay exempt (receiver dispatch).
+// No #on regions, no vk* grants, no sibling imports:
+// the glib.qs bundle merges every src/*.sr flat.
+//
+// Memory safety: both destroy() paths are unconditional teardown blocks
+// (SpriteSheet also drops its Asset), so partial setup plus repeat calls
+// are null-safe and idempotent. frameAt()/regionFor() return null past
+// the ends (callers null-check), mirroring childAt()/entityAt().
+
+class SpriteFrame {
+    private int fx;
+    private int fy;
+    private int fw;
+    private int fh;
+
+    construct(int x, int y, int width, int height) {
+        if (x < 0) { x = 0; }
+        if (y < 0) { y = 0; }
+        if (width < 0) { width = 0; }
+        if (height < 0) { height = 0; }
+        this.fx = x;
+        this.fy = y;
+        this.fw = width;
+        this.fh = height;
+    }
+
+    public int x() { return this.fx; }
+
+    public int y() { return this.fy; }
+
+    public int width() { return this.fw; }
+
+    public int height() { return this.fh; }
+}
+
+class SpriteSheet {
+    private Asset sheetAsset;
+    private string spath;
+    private int sw;
+    private int sh;
+    private int fw;
+    private int fh;
+    private bool validFlag;
+
+    construct(string sheetPath, int sheetWidth, int sheetHeight, int frameWidth, int frameHeight) {
+        if (sheetWidth < 0) { sheetWidth = 0; }
+        if (sheetHeight < 0) { sheetHeight = 0; }
+        if (frameWidth < 0) { frameWidth = 0; }
+        if (frameHeight < 0) { frameHeight = 0; }
+        this.spath = sheetPath;
+        this.sw = sheetWidth;
+        this.sh = sheetHeight;
+        this.fw = frameWidth;
+        this.fh = frameHeight;
+        this.sheetAsset = new Asset(sheetPath);
+        if (sheetPath == "") {
+            this.validFlag = false;
+            return;
+        }
+        if (frameWidth <= 0) {
+            this.validFlag = false;
+            return;
+        }
+        if (frameHeight <= 0) {
+            this.validFlag = false;
+            return;
+        }
+        this.validFlag = true;
+    }
+
+    public bool valid() { return this.validFlag; }
+
+    public string sheetPath() { return this.spath; }
+
+    public int sheetWidth() { return this.sw; }
+
+    public int sheetHeight() { return this.sh; }
+
+    public int frameWidth() { return this.fw; }
+
+    public int frameHeight() { return this.fh; }
+
+    public int columns() {
+        if (this.fw <= 0) { return 1; }
+        int colCount = this.sw / this.fw;
+        if (colCount < 1) { colCount = 1; }
+        return colCount;
+    }
+
+    public int rows() {
+        if (this.fh <= 0) { return 1; }
+        int rowCount = this.sh / this.fh;
+        if (rowCount < 1) { rowCount = 1; }
+        return rowCount;
+    }
+
+    public int frameCount() { return this.columns() * this.rows(); }
+
+    public SpriteFrame frameAt(int index) {
+        if (index < 0) { return null; }
+        int colCount = this.columns();
+        if (index >= this.frameCount()) { return null; }
+        int col = index % colCount;
+        int row = index / colCount;
+        return new SpriteFrame(col * this.fw, row * this.fh, this.fw, this.fh);
+    }
+
+    public SpriteFrame regionFor(int index) { return this.frameAt(index); }
+
+    public void destroy() {
+        if (this.sheetAsset != null) { this.sheetAsset.destroy(); }
+        this.spath = "";
+        this.sw = 0;
+        this.sh = 0;
+        this.fw = 0;
+        this.fh = 0;
+        this.validFlag = false;
+    }
+}
+
+// spriteSheetFromAsset -- SpriteSheet sized from REAL asset dims instead of
+// caller-passed sheet size. Silver has one construct per class (no overloads:
+// every vulkan-silver src class declares a single construct), so the Asset
+// path is a free function, not a second constructor. Valid source: sheet
+// path + imageWidth/imageHeight from the live Asset, requested frame size,
+// own fresh Asset over the same path (caller keeps theirs; destroy stays
+// independent). Null/invalid source: invalid sheet (empty path, 0x0 dims,
+// requested frames, valid() == false), never a crash. Bad frame size (<=0)
+// falls through to the SpriteSheet constructor, which marks it invalid.
+
+public SpriteSheet spriteSheetFromAsset(Asset source, int frameWidth, int frameHeight) {
+    if (source == null) {
+        return new SpriteSheet("", 0, 0, frameWidth, frameHeight);
+    }
+    if (source.valid() == false) {
+        return new SpriteSheet("", 0, 0, frameWidth, frameHeight);
+    }
+    return new SpriteSheet(source.assetPath(), source.imageWidth(), source.imageHeight(), frameWidth, frameHeight);
+}

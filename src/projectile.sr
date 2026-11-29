@@ -1,0 +1,56 @@
+mod export glib;
+
+// projectile.sr -- Projectile: GameObject plus velocity plus damage.
+//
+// Calls super(projectileName, x, y) first in its constructor, then pins
+// its own velocity. update() advances position by one velocity step per
+// tick (deltaTime scaling lands with the fixed-step loop). Damage defaults
+// to 10 (floor 0); setDamage() keeps the construct signature intact. The
+// projectile is one-hit in v1: the first live hit on a Character/Player
+// marks it spent and destroys it, so later sweeps ignore it (spent plus
+// destroyed guards). This file declares NO free functions, so the
+// flat-dispatch rule needs no audit here. No #on regions, no vk* grants,
+// no sibling imports: the glib.qs bundle merges every src/*.sr flat.
+
+class Projectile : GameObject {
+    private int vx;
+    private int vy;
+    private int dmg;
+    private bool spentFlag;
+
+    construct(string projectileName, int x, int y, int velocityX, int velocityY) {
+        super(projectileName, x, y);
+        this.vx = velocityX;
+        this.vy = velocityY;
+        this.dmg = 10;
+        this.spentFlag = false;
+        this.setObjectKind(glibKindProjectile);
+    }
+
+    public int velocityX() { return this.vx; }
+
+    public int velocityY() { return this.vy; }
+
+    public void update(double deltaTime) {
+        this.setPosition(this.x() + this.vx, this.y() + this.vy);
+    }
+
+    public int damage() { return this.dmg; }
+
+    public void setDamage(int damageAmount) {
+        if (damageAmount < 0) { damageAmount = 0; }
+        this.dmg = damageAmount;
+    }
+
+    public bool isSpent() { return this.spentFlag; }
+
+    public void onHit(GameObject other) {
+        if (other == null) { return; }
+        if (this.spentFlag) { return; }
+        if (this.isDestroyed()) { return; }
+        if (other.objectKind() == glibKindCharacter || other.objectKind() == glibKindPlayer) {
+            this.spentFlag = true;
+            this.destroy();
+        }
+    }
+}

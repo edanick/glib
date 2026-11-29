@@ -1,0 +1,107 @@
+mod export glib;
+
+// collide.sr -- Hitbox plus the AABB collision sweep, pure Silver.
+//
+// Hitbox is plain-int rect data; positions pass through untouched so
+// negative world coordinates survive, while widths/heights clamp to zero
+// (same split as Camera: position free, size floored). intersects() uses
+// the strict rule: a shared edge or corner touch is NOT an intersection,
+// only a positive-area overlap counts. glibOverlap() is the null-safe
+// two-body check; glibCollideAll() sweeps every unordered pair once,
+// fires onHit() both directions per overlapping pair, and returns the
+// hit-pair count (null array scores 0, null entries are skipped).
+// Dispatch note: method dispatch is static on the receiver compile-time
+// class, so the sweep downcasts by constructor-pinned objectKind() before
+// calling onHit() (mirror of the gui controlKind() pattern); tags live in
+// object.sr and are pinned in each subclass constructor, never retagged.
+// This file declares three public free functions with glib-prefixed
+// globally-unique bare names (a pre-release grep over src/ confirmed
+// glibOverlap/glibCollideAll/glibStrikeTarget appear nowhere else). No #on
+// regions, no vk* grants, no sibling imports: the glib.qs bundle merges
+// every src/*.sr flat.
+
+class Hitbox {
+    private int hx;
+    private int hy;
+    private int hw;
+    private int hh;
+
+    construct(int x, int y, int width, int height) {
+        if (width < 0) { width = 0; }
+        if (height < 0) { height = 0; }
+        this.hx = x;
+        this.hy = y;
+        this.hw = width;
+        this.hh = height;
+    }
+
+    public int x() { return this.hx; }
+
+    public int y() { return this.hy; }
+
+    public int width() { return this.hw; }
+
+    public int height() { return this.hh; }
+
+    // Strict AABB: each early-out uses <= so edge contact rejects; only a
+    // positive-area intersection returns true. Null never intersects.
+    public bool intersects(Hitbox other) {
+        if (other == null) { return false; }
+        if (this.hx + this.hw <= other.x()) { return false; }
+        if (other.x() + other.width() <= this.hx) { return false; }
+        if (this.hy + this.hh <= other.y()) { return false; }
+        if (other.y() + other.height() <= this.hy) { return false; }
+        return true;
+    }
+}
+
+// Null-safe two-body overlap; delegates to GameObject.overlaps().
+public bool glibOverlap(GameObject first, GameObject second) {
+    if (first == null) { return false; }
+    if (second == null) { return false; }
+    return first.overlaps(second);
+}
+
+// One direction of a hit pair: downcast by constructor-pinned kind so the
+// concrete onHit() override runs under static dispatch; plain objects and
+// Npc fall through to the base no-op hook.
+public void glibStrikeTarget(GameObject target, GameObject other) {
+    if (target == null) { return; }
+    if (other == null) { return; }
+    if (target.objectKind() == glibKindProjectile) {
+        Projectile bolt = target as Projectile;
+        bolt.onHit(other);
+        return;
+    }
+    if (target.objectKind() == glibKindPlayer) {
+        Player champ = target as Player;
+        champ.onHit(other);
+        return;
+    }
+    if (target.objectKind() == glibKindCharacter) {
+        Character actor = target as Character;
+        actor.onHit(other);
+        return;
+    }
+    target.onHit(other);
+}
+
+// Sweep every unordered pair once; on overlap fire onHit() both directions
+// and count the pair. Null array scores 0; null entries are skipped.
+public int glibCollideAll(GameObject[] entities) {
+    if (entities == null) { return 0; }
+    int hits = 0;
+    for (int i = 0; i < entities.length; i++) {
+        GameObject first = entities[i];
+        if (first == null) { continue; }
+        for (int j = i + 1; j < entities.length; j++) {
+            GameObject second = entities[j];
+            if (second == null) { continue; }
+            if (glibOverlap(first, second) == false) { continue; }
+            hits++;
+            glibStrikeTarget(first, second);
+            glibStrikeTarget(second, first);
+        }
+    }
+    return hits;
+}

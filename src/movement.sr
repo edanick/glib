@@ -1,0 +1,31 @@
+mod export glib;
+
+// movement.sr -- WASD movement math over InputState, pure Silver.
+// Base step is baseMoveSpeed() per tick; holding MOVE_SPRINT swaps in
+// sprintMoveSpeed(). W moves up (y minus one step), S down, A left,
+// D right; diagonals apply both axes. Null entity/input is a no-op.
+// This file declares NO classes with OS state, NO #on regions, NO vk*
+// grants, and NO sibling imports: the glib.qs bundle merges every
+// src/*.sr flat, so the free-function names below MUST stay globally
+// unique across all modules.
+
+// Base walk step in world units per tick.
+public int baseMoveSpeed() { return 5; }
+
+// Sprint step in world units per tick while shift is held.
+public int sprintMoveSpeed() { return 10; }
+
+// Advance entity one step from the held keys in input.
+public void moveWithInput(GameObject entity, InputState input) {
+    if (entity == null) { return; }
+    if (input == null) { return; }
+    int step = baseMoveSpeed();
+    if (input.isDown(MOVE_SPRINT)) { step = sprintMoveSpeed(); }
+    int nextX = entity.x();
+    int nextY = entity.y();
+    if (input.isDown(MOVE_UP)) { nextY = nextY - step; }
+    if (input.isDown(MOVE_DOWN)) { nextY = nextY + step; }
+    if (input.isDown(MOVE_LEFT)) { nextX = nextX - step; }
+    if (input.isDown(MOVE_RIGHT)) { nextX = nextX + step; }
+    entity.setPosition(nextX, nextY);
+}

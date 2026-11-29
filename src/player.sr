@@ -1,0 +1,120 @@
+mod export glib;
+
+// player.sr -- Player plus Character plus Npc, each a GameObject child.
+//
+// Each class calls super(playerName/characterName/npcName, x, y) first
+// in its constructor and routes update() through the base position
+// logic (M1 stub holds position). Player adds updateWithInput(), which
+// routes through the movement math (moveWithInput). Character and Player
+// also carry health (default 100, floor 0, ceiling unbounded in v1):
+// takeDamage() floors negative hits at 0 and destroys at 0, isAlive()
+// reads not-destroyed plus above-zero, and onHit() takes damage from live
+// projectiles only (kind-checked plus spent/destroyed guards: dispatch is
+// static, so the collide.sr sweep downcasts before calling). Npc is
+// untouched by the collision step: no health, no override, keeps the
+// plain-object kind. This file declares NO free functions, so the
+// flat-dispatch rule needs no audit here.
+// No #on regions, no vk* grants, no sibling imports: the glib.qs
+// bundle merges every src/*.sr flat.
+
+class Player : GameObject {
+    private int hp;
+
+    construct(string playerName, int x, int y) {
+        super(playerName, x, y);
+        this.hp = 100;
+        this.setObjectKind(glibKindPlayer);
+    }
+
+    public void update(double deltaTime) {
+        this.setPosition(this.x(), this.y());
+    }
+
+    public void updateWithInput(double deltaTime, InputState input) {
+        moveWithInput(this, input);
+    }
+
+    public int health() { return this.hp; }
+
+    public void setHealth(int healthValue) {
+        if (healthValue < 0) { healthValue = 0; }
+        this.hp = healthValue;
+    }
+
+    public void takeDamage(int damageAmount) {
+        if (damageAmount < 0) { damageAmount = 0; }
+        this.hp = this.hp - damageAmount;
+        if (this.hp < 0) { this.hp = 0; }
+        if (this.hp == 0) { this.destroy(); }
+    }
+
+    public bool isAlive() {
+        if (this.isDestroyed()) { return false; }
+        if (this.hp <= 0) { return false; }
+        return true;
+    }
+
+    public void onHit(GameObject other) {
+        if (other == null) { return; }
+        if (other.objectKind() == glibKindProjectile) {
+            Projectile bolt = other as Projectile;
+            if (bolt.isDestroyed()) { return; }
+            if (bolt.isSpent()) { return; }
+            this.takeDamage(bolt.damage());
+        }
+    }
+}
+
+class Character : GameObject {
+    private int hp;
+
+    construct(string characterName, int x, int y) {
+        super(characterName, x, y);
+        this.hp = 100;
+        this.setObjectKind(glibKindCharacter);
+    }
+
+    public void update(double deltaTime) {
+        this.setPosition(this.x(), this.y());
+    }
+
+    public int health() { return this.hp; }
+
+    public void setHealth(int healthValue) {
+        if (healthValue < 0) { healthValue = 0; }
+        this.hp = healthValue;
+    }
+
+    public void takeDamage(int damageAmount) {
+        if (damageAmount < 0) { damageAmount = 0; }
+        this.hp = this.hp - damageAmount;
+        if (this.hp < 0) { this.hp = 0; }
+        if (this.hp == 0) { this.destroy(); }
+    }
+
+    public bool isAlive() {
+        if (this.isDestroyed()) { return false; }
+        if (this.hp <= 0) { return false; }
+        return true;
+    }
+
+    public void onHit(GameObject other) {
+        if (other == null) { return; }
+        if (other.objectKind() == glibKindProjectile) {
+            Projectile bolt = other as Projectile;
+            if (bolt.isDestroyed()) { return; }
+            if (bolt.isSpent()) { return; }
+            this.takeDamage(bolt.damage());
+        }
+    }
+}
+
+class Npc : GameObject {
+    construct(string npcName, int x, int y) {
+        super(npcName, x, y);
+    }
+
+    public void update(double deltaTime) {
+        this.setPosition(this.x(), this.y());
+    }
+}
